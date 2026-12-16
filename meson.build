@@ -1,7 +1,7 @@
 project(
   'SDL3_net',
   'c',
-  version: '3.1.0',
+  version: '3.2.0',
   license: 'Zlib',
   meson_version: '>= 1.0.0',
   default_options: [

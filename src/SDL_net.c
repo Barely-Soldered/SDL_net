@@ -186,8 +186,7 @@ static int WindowsPoll(struct pollfd *fds, unsigned int nfds, int timeout)
 #include <linux/rtnetlink.h>
 #endif
 
-#if defined(SDL_PLATFORM_LINUX) || defined(SDL_PLATFORM_ANDROID) || defined(SDL_PLATFORM_APPLE) || defined(SDL_PLATFORM_FREEBSD) || defined(SDL_PLATFORM_OPENBSD) || defined(SDL_PLATFORM_NETBSD)
-#define USE_GETIFADDRS 1
+#ifdef HAVE_GETIFADDRS
 #include <ifaddrs.h>
 #endif
 
@@ -487,11 +486,21 @@ static void RefreshInterfaces(void)  // WINDOWS VERSION
     SDL_free(addrs);
 }
 
-#elif defined(USE_NETLINK) || defined(USE_GETIFADDRS)
+#elif defined(USE_NETLINK) || defined(HAVE_GETIFADDRS)
 
 // AF_NETLINK covers Linux (and by extension Android). PF_ROUTE covers the BSDs (and by extension Apple platforms).
 // This doesn't cover all Unix platforms that ever existed, but this hits just about everything that is still being maintained seriously.
 
+#if defined(SDL_PLATFORM_HAIKU)  // haiku has its own thing for monitoring, but needs getifaddrs.
+extern bool NET_HAIKU_InitInterfaceChangeNotifications(SDL_AtomicInt *changed);
+extern void NET_HAIKU_QuitInterfaceChangeNotifications(void);
+#elif defined(USE_NETLINK) || defined(PF_ROUTE)
+#define USE_NETWORK_MONITOR 1
+#else
+#warning unknown network monitoring system for this platform - will not report network changes
+#endif
+
+#if defined(USE_NETWORK_MONITOR)
 static SDL_Thread *interface_change_notifications_thread = NULL;
 static SDL_AtomicInt interface_change_notifications_flag;  // !!! FIXME
 
@@ -513,7 +522,7 @@ static int SDLCALL LinuxInterfaceChangeNotificationThread(void *data)
     struct sockaddr_nl addr;
     SDL_zero(addr);
     addr.nl_family = AF_NETLINK;
-    addr.nl_pid = getpid();
+    addr.nl_pid = 0;  // zero==let the kernel choose a unique number. THIS IS THE SOCKET PORT ID, NOT THE PROCESS ID!
     addr.nl_groups = RTMGRP_LINK|RTMGRP_IPV4_IFADDR|RTMGRP_IPV6_IFADDR;
     if (bind(fd, (struct sockaddr *) &addr, sizeof (addr)) == -1) {
         close(fd);
@@ -559,21 +568,32 @@ static int SDLCALL LinuxInterfaceChangeNotificationThread(void *data)
 
     return 0;
 }
+#endif
 
 static bool InitInterfaceChangeNotifications(void)  // LINUX/BSD VERSION
 {
+#ifdef USE_NETWORK_MONITOR
     interface_change_notifications_thread = SDL_CreateThread(LinuxInterfaceChangeNotificationThread, "SDLNetIfaceEnum", NULL);
     return (interface_change_notifications_thread != NULL);
+#elif defined(SDL_PLATFORM_HAIKU)
+    return NET_HAIKU_InitInterfaceChangeNotifications(&interfaces_have_changed);
+#else
+    return true;
+#endif
 }
 
 static void QuitInterfaceChangeNotifications(void)  // LINUX/BSD VERSION
 {
+#ifdef USE_NETWORK_MONITOR
     if (interface_change_notifications_thread) {
         SDL_SetAtomicInt(&interface_change_notifications_flag, 1);
         SDL_WaitThread(interface_change_notifications_thread, NULL);
         SDL_SetAtomicInt(&interface_change_notifications_flag, 0);
     }
     interface_change_notifications_thread = NULL;
+#elif defined(SDL_PLATFORM_HAIKU)
+    NET_HAIKU_QuitInterfaceChangeNotifications();
+#endif
 }
 
 static void RefreshInterfaces(void)  // LINUX/BSD VERSION
@@ -700,7 +720,7 @@ failed:
     NetworkInterface *new_interfaces = NULL;
     int new_num_interfaces = 0;
     for (struct ifaddrs *i = ifaddr; i != NULL; i = i->ifa_next) {
-        if (i->ifa_name != NULL) {
+        if (i->ifa_name && i->ifa_addr && (i->ifa_flags & IFF_UP)) {
             new_num_interfaces++;
         }
     }
@@ -715,9 +735,9 @@ failed:
     }
 
     NetworkInterface *iface = &new_interfaces[0];
-    for (struct ifaddrs *i = ifaddr; i != NULL; i = i->ifa_next, iface++) {
-        if (i->ifa_name == NULL) {
-            continue;  // i guess.
+    for (struct ifaddrs *i = ifaddr; i != NULL; i = i->ifa_next) {
+        if (!i->ifa_name || !i->ifa_addr || ((i->ifa_flags & IFF_UP) == 0)) {
+            continue;
         }
 
         // !!! FIXME: getifaddrs doesn't return the sockaddr length, so we have to go with known protocols.  :/
@@ -730,7 +750,6 @@ failed:
             iface->address = CreateSDLNetAddrFromSockAddr(i->ifa_addr, sizeof (struct sockaddr_in6));
         } else {
             new_num_interfaces--;
-            iface--;
             continue;
         }
 
@@ -749,6 +768,8 @@ failed:
             NET_UnrefAddress(iface->broadcast);  // just in case.
             goto failed;
         }
+
+        iface++;
     }
 
 succeeded:
@@ -1250,6 +1271,34 @@ const char *NET_GetAddressString(NET_Address *addr)
             SDL_SetError("Address not yet resolved");  // if this resolved in a race condition, too bad, try again.
         }
     }
+    return retval;
+}
+
+const void * NET_GetAddressBytes(NET_Address *addr, int *num_bytes)
+{
+    if (!num_bytes) {
+        SDL_InvalidParamError("num_bytes");
+        return NULL;
+    }
+
+    *num_bytes = 0;
+
+    if (!addr) {
+        SDL_InvalidParamError("address");
+        return NULL;
+    }
+
+    const void *retval = NULL;
+    const NET_Status rc = NET_GetAddressStatus(addr);
+    if (rc == NET_SUCCESS) {
+        const struct addrinfo *ainfo = addr->ainfo;
+        SDL_assert(ainfo != NULL);
+        retval = (const void *) ainfo->ai_addr;
+        *num_bytes = (int) ainfo->ai_addrlen;
+    } else if (rc != NET_FAILURE) {  // if NET_FAILURE, it'll set the error message.
+        SDL_SetError("Address not yet resolved");
+    }
+
     return retval;
 }
 
@@ -2138,7 +2187,7 @@ static NET_Status SendOneDatagram(NET_DatagramSocket *sock, NET_Address *addr, U
                     SetSocketError("Failed to send from socket", err);  // so there's a clear error message, but keep going, maybe something else works out.
                 }
             }
-        } else if (!addr) {  // iterate all interfaces for this broadcast.
+        } else if (!addr && InterfacesReady()) {  // iterate all interfaces for this broadcast.
             SDL_LockRWLockForReading(interface_rwlock);
             for (int i = 0; i < num_interfaces; i++) {
                 const NET_Address *bc = interfaces[i].broadcast;
